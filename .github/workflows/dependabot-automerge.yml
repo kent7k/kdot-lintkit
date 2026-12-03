@@ -1,0 +1,142 @@
+# Dependabot の PR を分けて、規則を通った物だけ CI の後ろで squash merge する。正: docs/dependabot-automation.md。
+#
+# 同じファイルを kent7k/.dotfiles と kent7k/kdot-lintkit に写す（違うのは下の env POLICY の置き場だけ。規則の repo ごとの差は
+# policy の表 REPOS）。正は kdot-hq の版（docs/github-cicd-secretary-plan-2026-10.md §11.3）。
+#
+# 呼ぶのは ci.yml の job dependabot だけ（workflow_call）。門（check・secrets）の結論を入力で受ける＝判定と CI を分ける。
+#
+# なぜ pull_request（の中の workflow_call）か:
+#   - この repo は GitHub Free の private で、ruleset・branch protection・auto-merge（gh pr merge --auto）が使えない。
+#     「必須の検査が通るまで merge しない」を GitHub に預けられないので、同じ run の `needs:` で門の後ろに置く。
+#   - pull_request_target は門の job と同じ run に居られず、結論を待つ仕掛け（workflow_run・ポーリング）が別に要る。採らない。
+#   - Dependabot が起こした pull_request の GITHUB_TOKEN は既定で読み取りだけ。job の permissions で要る分だけ上げる。
+#
+# 特権の job（policy・merge）は PR の枝のコードを実行しない:
+#   - checkout するのは base（main）の sha の scripts/dependabot-policy.mjs 1 本だけ。install も build もしない。
+#   - PR 由来の文字列（依存の名前・ファイル名）は env で渡し、shell の文に埋めない。
+#
+# 止める: 下の AUTOMERGE_MODE を dry-run に（判定を Job Summary に出すだけ。ラベル・コメント・merge をしない）。
+name: dependabot-automerge
+
+on:
+  workflow_call:
+    inputs:
+      check-result:
+        description: "ci.yml の job check の結論（needs.check.result）"
+        required: true
+        type: string
+      secrets-result:
+        description: "ci.yml の job secrets の結論（needs.secrets.result）。secrets の門が無い repo（lintkit）は none と書く"
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  # on ＝規則を通った PR を merge する／dry-run ＝判定だけ（止めるときはここを dry-run に戻す）。経緯は docs/dependabot-automation.md §7。
+  AUTOMERGE_MODE: dry-run
+  # 規則 1 本の置き場（kdot-hq は scripts/・写しの repo は .github/）
+  POLICY: .github/dependabot-policy.mjs
+
+jobs:
+  policy:
+    name: 判定
+    # 二重の確認（ci.yml の呼ぶ側にも同じ条件がある）
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # base の規則 1 本を取る
+      pull-requests: write # 変更ファイルの一覧・ラベル・コメント
+    outputs:
+      verdict: ${{ steps.judge.outputs.verdict }}
+      merge: ${{ steps.judge.outputs.merge }}
+    steps:
+      - name: 更新の中身を読む（fetch-metadata）
+        id: meta
+        # 読めない PR（Dependabot の署名でない commit が混じる等）でも止めず、空の一覧＝「人が見る」に倒す
+        continue-on-error: true
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: 規則を main から取る（PR の枝の版は使わない）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: ${{ env.POLICY }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: 変更ファイルの一覧
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' > "${RUNNER_TEMP}/files.txt"
+
+      - name: 判定して Job Summary に出す
+        id: judge
+        env:
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+          FILES_PATH: ${{ runner.temp }}/files.txt
+          COMMENT_PATH: ${{ runner.temp }}/comment.md
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_ACTOR: ${{ github.actor }}
+          CI_CHECK: ${{ inputs.check-result }}
+          CI_SECRETS: ${{ inputs.secrets-result }}
+        run: node "$POLICY"
+
+      - name: ラベル deps:auto（規則を通った）
+        if: env.AUTOMERGE_MODE == 'on' && steps.judge.outputs.verdict == 'auto'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" -f 'labels[]=deps:auto' --silent
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/deps:review" --silent 2>/dev/null || true
+
+      - name: ラベル deps:review（人が見る）
+        if: env.AUTOMERGE_MODE == 'on' && steps.judge.outputs.verdict == 'review'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" -f 'labels[]=deps:review' --silent
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/deps:auto" --silent 2>/dev/null || true
+
+      - name: 人へ回す理由を PR に 1 件だけ書く（前の回のコメントは書き換える）
+        if: env.AUTOMERGE_MODE == 'on' && steps.judge.outputs.merge != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_PATH: ${{ runner.temp }}/comment.md
+        run: |
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '[.[] | select(.body | startswith("<!-- dependabot-policy -->"))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F "body=@${COMMENT_PATH}" --silent
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${COMMENT_PATH}" --silent
+          fi
+
+  merge:
+    name: squash merge（規則と門を両方通った時だけ）
+    needs: policy
+    # merge=true は「判定が auto・門が全部 success・mode が on」の 3 つが揃った時だけ立つ（scripts/dependabot-policy.mjs の decide）
+    # secrets の none は呼ぶ側が字で書いた時だけ（needs の結論は success・failure・cancelled・skipped のどれかで none にならない）。
+    # 門の要否の正は policy の表 REPOS（kdot-hq と dotfiles は secrets も success でないと merge=true にならない）
+    if: needs.policy.outputs.merge == 'true' && inputs.check-result == 'success' && (inputs.secrets-result == 'success' || inputs.secrets-result == 'none')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # merge
+      pull-requests: write
+    steps:
+      - name: gh pr merge --squash（CI が見た sha のままの時だけ）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR_NUMBER" --squash --match-head-commit "$HEAD_SHA"
+          echo "### merge した — #${PR_NUMBER}（${HEAD_SHA}）" >> "$GITHUB_STEP_SUMMARY"

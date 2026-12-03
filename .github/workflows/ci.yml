@@ -17,3 +17,18 @@ jobs:
           node-version: 22
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+
+  # Dependabot の PR だけ: 門の結論を渡して、判定（と、規則を通った物の merge）を呼ぶ。
+  # 規則と workflow は kdot-hq の写し（.github/dependabot-policy.mjs・dependabot-automerge.yml・正は kdot-hq docs/dependabot-automation.md）。
+  # lintkit に secrets の門は無いので secrets-result は字で none（規則の表 REPOS の lintkit も check だけを見る）。
+  # main へ merge しても配られない（publish.yml はタグの時だけ）。
+  dependabot:
+    needs: [check]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' }}
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/dependabot-automerge.yml
+    with:
+      check-result: ${{ needs.check.result }}
+      secrets-result: none

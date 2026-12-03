@@ -15,38 +15,26 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    # 束は「機械が merge できる物」と「人が見る物」を混ぜない形に割る（2026-12-03・1 件でも人が見る依存が入ると束ごと止まる）。
+    # 判定は .github/dependabot-policy.mjs（kdot-hq の写し・kdot-hq docs/dependabot-automation.md §3）:
+    #   dev-minor-patch  開発依存の minor/patch → 機械（typescript だけは人）
+    #   prod-patch       本番依存の patch       → 機械
+    #   prod-minor       本番依存の minor       → 人（packages/* の dependencies＝使う側に配る版）
+    #   major は束ねず 1 本ずつ → 人（eslint 10 のように移行の判断材料として PR を残す）
+    # main へ merge しても配られない（publish はタグの時だけ）。
     groups:
-      # メジャーは 1 件ずつ見たいので minor/patch だけまとめる
-      lint-tooling:
-        patterns:
-          - "eslint*"
-          - "@eslint/*"
-          - "typescript-eslint"
-          - "eslint-plugin-*"
-          - "eslint-config-*"
-          - "@next/eslint-plugin-next"
-          - "prettier"
-          - "stylelint*"
-          - "markdownlint*"
-        update-types:
-          - "minor"
-          - "patch"
-      misc:
-        patterns:
-          - "*"
-        exclude-patterns:
-          - "eslint*"
-          - "@eslint/*"
-          - "typescript-eslint"
-          - "eslint-plugin-*"
-          - "eslint-config-*"
-          - "@next/eslint-plugin-next"
-          - "prettier"
-          - "stylelint*"
-          - "markdownlint*"
-        update-types:
-          - "minor"
-          - "patch"
+      dev-minor-patch:
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+      prod-patch:
+        dependency-type: "production"
+        update-types: ["patch"]
+      prod-minor:
+        dependency-type: "production"
+        update-types: ["minor"]
+    cooldown:
+      default-days: 5
+      semver-major-days: 14
 
   - package-ecosystem: "github-actions"
     directory: "/"
